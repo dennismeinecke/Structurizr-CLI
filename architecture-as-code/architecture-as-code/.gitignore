@@ -1,0 +1,3 @@
+build/
+.structurizr-cli/
+__pycache__/

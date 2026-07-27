@@ -1,0 +1,114 @@
+name: Architecture
+
+# The model is validated on every change, the same way it is validated on a
+# laptop. Diagrams are build output, never committed by hand.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  # Pinned deliberately. An unpinned toolchain is drift with extra steps.
+  STRUCTURIZR_VERSION: "2025.11.09"
+
+jobs:
+  validate:
+    name: Validate architecture model
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Structurizr CLI
+        id: cli-cache
+        uses: actions/cache@v4
+        with:
+          path: .structurizr-cli
+          key: structurizr-cli-${{ env.STRUCTURIZR_VERSION }}
+
+      - name: Install Structurizr CLI
+        if: steps.cli-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p .structurizr-cli
+          curl -sSL -o cli.zip \
+            "https://github.com/structurizr/cli/releases/download/v${STRUCTURIZR_VERSION}/structurizr-cli.zip"
+          unzip -q cli.zip -d .structurizr-cli
+          chmod +x .structurizr-cli/structurizr.sh
+
+      # Gate 1: does the model parse and satisfy Structurizr's own schema.
+      - name: Parse the model
+        run: ./.structurizr-cli/structurizr.sh validate -workspace workspace.dsl
+
+      # Gate 2: turn the model into machine-readable output plus diagrams.
+      - name: Export model and diagrams
+        run: |
+          set -euo pipefail
+          ./.structurizr-cli/structurizr.sh export -workspace workspace.dsl -format json -output build
+          ./.structurizr-cli/structurizr.sh export -workspace workspace.dsl -format mermaid -output build
+
+      # Gate 3: the rules that encode our standards have to work.
+      - name: Test the rules
+        working-directory: governance
+        run: python3 test_rules.py ../build/workspace.json
+
+      # Gate 4: the standards themselves. This is the one that blocks a merge.
+      - name: Enforce architecture standards
+        run: python3 governance/validate_architecture.py build/workspace.json
+
+      - name: Publish diagrams and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: architecture-${{ github.sha }}
+          path: |
+            build/*.mmd
+            build/workspace.json
+            build/architecture-report.md
+          retention-days: 30
+
+      - name: Comment findings on the pull request
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = 'build/architecture-report.md';
+            if (!fs.existsSync(path)) return;
+            const body = fs.readFileSync(path, 'utf8');
+            const marker = '## Architecture validation';
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c =>
+              c.user.type === 'Bot' && c.body.startsWith(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
